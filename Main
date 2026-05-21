@@ -1,0 +1,145 @@
+-- ServerHop.lua
+-- Hops to a different active server, skipping your current one and any with friends.
+-- Works for packed games like Brookhaven where every server is at max capacity.
+
+local TeleportService = game:GetService("TeleportService")
+local HttpService     = game:GetService("HttpService")
+local Players         = game:GetService("Players")
+
+local LocalPlayer  = Players.LocalPlayer
+local PlaceId      = game.PlaceId
+local CurrentJobId = game.JobId
+
+-- ─── Config ──────────────────────────────────────────────────────────────────
+local MAX_TRIES    = 20   -- max servers to attempt before giving up
+local RETRY_DELAY  = 2    -- seconds to wait between rejected attempts (lets slots open up)
+-- ─────────────────────────────────────────────────────────────────────────────
+
+local function log(msg)
+    print("[ServerHop] " .. tostring(msg))
+end
+
+-- Returns { [jobId] = true } for every server a Roblox friend is currently in.
+local function getFriendServers()
+    local out = {}
+
+    local ok, pages = pcall(Players.GetFriendsAsync, Players, LocalPlayer.UserId)
+    if not ok then
+        log("Friends list unavailable — skipping friend filter.")
+        return out
+    end
+
+    local ids = {}
+    for _, f in ipairs(pages:GetCurrentPage()) do
+        table.insert(ids, f.Id)
+    end
+    if #ids == 0 then return out end
+
+    local body = HttpService:JSONEncode({ userIds = ids })
+    local presOk, pres = pcall(function()
+        local res = request({
+            Url     = "https://presence.roblox.com/v1/presence/users",
+            Method  = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body    = body,
+        })
+        return HttpService:JSONDecode(res.Body)
+    end)
+
+    if presOk and pres and pres.userPresences then
+        for _, p in ipairs(pres.userPresences) do
+            if p.gameInstanceId and tostring(p.placeId) == tostring(PlaceId) then
+                out[p.gameInstanceId] = true
+            end
+        end
+        local n = 0
+        for _ in pairs(out) do n = n + 1 end
+        if n > 0 then log(n .. " friend server(s) will be skipped.") end
+    else
+        log("Presence API unavailable — friend filter skipped.")
+    end
+
+    return out
+end
+
+-- Fetch the server list (Desc = most active servers first).
+local function getServerPool(friendServers)
+    local pool = {}
+
+    local ok, data = pcall(function()
+        local url = "https://games.roblox.com/v1/games/" .. PlaceId
+                    .. "/servers/Public?sortOrder=Desc&limit=100"
+        return HttpService:JSONDecode(game:HttpGet(url, true))
+    end)
+
+    if not ok or not data or not data.data then
+        log("Failed to fetch server list.")
+        return pool
+    end
+
+    for _, srv in ipairs(data.data) do
+        -- Only exclude our current server and friend servers — no fill% filter.
+        -- For packed games (Brookhaven etc) all servers are full; we rely on
+        -- the retry loop + RETRY_DELAY to land in one as slots open up.
+        if srv.id ~= CurrentJobId and not friendServers[srv.id] then
+            table.insert(pool, srv)
+        end
+    end
+
+    -- Shuffle so we don't hammer the same servers every run.
+    for i = #pool, 2, -1 do
+        local j = math.random(i)
+        pool[i], pool[j] = pool[j], pool[i]
+    end
+
+    log(#pool .. " candidate server(s) found.")
+    return pool
+end
+
+-- ─── Run ─────────────────────────────────────────────────────────────────────
+log("Checking friends...")
+local friendServers = getFriendServers()
+
+log("Fetching server list...")
+local pool = getServerPool(friendServers)
+
+if #pool == 0 then
+    log("No candidate servers found. Try again.")
+    return
+end
+
+local index = 0
+local done  = false
+
+local function tryNext()
+    index = index + 1
+
+    if done then return end
+
+    if index > MAX_TRIES or index > #pool then
+        done = true
+        log("Reached max attempts (" .. MAX_TRIES .. "). Try running the script again.")
+        return
+    end
+
+    local srv     = pool[index]
+    local tokens  = srv.playerTokens
+    local playing = (type(tokens) == "table" and #tokens > 0) and #tokens or (srv.playing or 0)
+    local maxP    = srv.maxPlayers or 0
+
+    log(("Try %d/%d — %d/%d players"):format(
+        index, math.min(#pool, MAX_TRIES), playing, maxP))
+
+    TeleportService:TeleportToPlaceInstance(PlaceId, srv.id, LocalPlayer)
+end
+
+-- When Roblox fires GameFull (error 772) wait a moment then try the next server.
+-- The wait gives other players time to leave so slots open up.
+TeleportService.TeleportInitFailed:Connect(function(_, _, errorMsg)
+    if done then return end
+    log("Rejected (" .. tostring(errorMsg) .. ") — waiting " .. RETRY_DELAY .. "s then trying next...")
+    task.wait(RETRY_DELAY)
+    tryNext()
+end)
+
+tryNext()
